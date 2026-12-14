@@ -130,9 +130,10 @@ public class StickerContentProvider extends ContentProvider {
         };
         MatrixCursor cursor = new MatrixCursor(columns);
         for (StickerItem s : stickers) {
+            String emoji = (s.emoji != null && !s.emoji.trim().isEmpty()) ? s.emoji.trim() : "😀";
             cursor.addRow(new Object[]{
                     s.imageFileName,
-                    s.emoji,
+                    emoji,
                     "Sticker personalizado",
                     s.hasSound() ? s.soundFileName : null
             });
