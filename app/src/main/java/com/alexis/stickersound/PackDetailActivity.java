@@ -44,8 +44,16 @@ public class PackDetailActivity extends AppCompatActivity {
     private String pendingWebpFile;
     private String pendingSoundFile;
     private TextView activeAudioStatusView;
+    private Button activeSaveButton;
     private MediaRecorder mediaRecorder;
     private boolean isRecording = false;
+
+    private final ActivityResultLauncher<Intent> whatsappExportLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (result.getResultCode() == RESULT_OK) {
+                    Toast.makeText(this, "Paquete enviado a WhatsApp", Toast.LENGTH_SHORT).show();
+                }
+            });
 
     private final ActivityResultLauncher<String> pickImageLauncher =
             registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
@@ -63,16 +71,37 @@ public class PackDetailActivity extends AppCompatActivity {
     private final ActivityResultLauncher<String[]> pickAudioLauncher =
             registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
                 if (uri != null) {
-                    try {
-                        String path = uri.toString().toLowerCase();
-                        String ext = path.endsWith(".m4a") ? ".m4a" : ".opus";
-                        pendingSoundFile = MediaProcessor.importAudioFile(this, packId, uri, ext);
-                        if (activeAudioStatusView != null) {
-                            activeAudioStatusView.setText("Audio listo: " + pendingSoundFile);
-                        }
-                    } catch (Exception e) {
-                        Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+                    if (activeAudioStatusView != null) {
+                        activeAudioStatusView.setText("Convirtiendo audio (máx. 10s)...");
                     }
+                    if (activeSaveButton != null) {
+                        activeSaveButton.setEnabled(false);
+                    }
+                    new Thread(() -> {
+                        try {
+                            String convertedFile = MediaProcessor.importAndConvertAudio(this, packId, uri);
+                            runOnUiThread(() -> {
+                                pendingSoundFile = convertedFile;
+                                File f = new File(MediaProcessor.getPackDir(this, packId), convertedFile);
+                                if (activeAudioStatusView != null) {
+                                    activeAudioStatusView.setText("Audio listo (" + (f.length() / 1024) + " KB)");
+                                }
+                                if (activeSaveButton != null) {
+                                    activeSaveButton.setEnabled(true);
+                                }
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> {
+                                if (activeAudioStatusView != null) {
+                                    activeAudioStatusView.setText("Error: no se pudo convertir el audio");
+                                }
+                                if (activeSaveButton != null) {
+                                    activeSaveButton.setEnabled(true);
+                                }
+                                Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+                            });
+                        }
+                    }).start();
                 }
             });
 
@@ -136,9 +165,11 @@ public class PackDetailActivity extends AppCompatActivity {
             }
         });
 
-        btnPickAudio.setOnClickListener(v -> pickAudioLauncher.launch(new String[]{"audio/ogg", "audio/opus", "audio/mp4", "audio/*"}));
+        btnPickAudio.setOnClickListener(v ->
+                pickAudioLauncher.launch(new String[]{"audio/*"})
+        );
 
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Configurar Sticker")
                 .setView(dialogView)
                 .setCancelable(false)
@@ -146,13 +177,23 @@ public class PackDetailActivity extends AppCompatActivity {
                     if (isRecording) stopRecordingOpus(btnRecord);
                     String emoji = etEmoji.getText().toString().trim();
                     dbHelper.addSticker(packId, pendingWebpFile, pendingSoundFile, emoji);
+                    activeAudioStatusView = null;
+                    activeSaveButton = null;
                     refreshPack();
                 })
                 .setNegativeButton("Cancelar", (d, w) -> {
                     if (isRecording) stopRecordingOpus(btnRecord);
                     webpFile.delete();
+                    if (pendingSoundFile != null) {
+                        new File(MediaProcessor.getPackDir(this, packId), pendingSoundFile).delete();
+                    }
+                    activeAudioStatusView = null;
+                    activeSaveButton = null;
                 })
-                .show();
+                .create();
+
+        dialog.show();
+        activeSaveButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
     }
 
     private void startRecordingOpus(Button btnRecord) {
@@ -163,7 +204,7 @@ public class PackDetailActivity extends AppCompatActivity {
         try {
             String recName = "rec_" + System.currentTimeMillis() + ".opus";
             File outFile = new File(MediaProcessor.getPackDir(this, packId), recName);
-            mediaRecorder = MediaProcessor.startOpusRecording(outFile, (mr, what, extra) -> {
+            mediaRecorder = MediaProcessor.startOpusRecording(this, outFile, (mr, what, extra) -> {
                 if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
                     stopRecordingOpus(btnRecord);
                     Toast.makeText(this, "Límite de 10 segundos alcanzado", Toast.LENGTH_SHORT).show();
@@ -187,11 +228,28 @@ public class PackDetailActivity extends AppCompatActivity {
                 mediaRecorder.release();
                 mediaRecorder = null;
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            if (pendingSoundFile != null) {
+                new File(MediaProcessor.getPackDir(this, packId), pendingSoundFile).delete();
+                pendingSoundFile = null;
+            }
+        }
         isRecording = false;
         btnRecord.setText("🎙️ Grabar (.opus)");
-        if (activeAudioStatusView != null && pendingSoundFile != null) {
-            activeAudioStatusView.setText("Audio grabado: " + pendingSoundFile);
+
+        if (pendingSoundFile != null) {
+            File recFile = new File(MediaProcessor.getPackDir(this, packId), pendingSoundFile);
+            if (!recFile.exists() || recFile.length() < 512) {
+                recFile.delete();
+                pendingSoundFile = null;
+                if (activeAudioStatusView != null) {
+                    activeAudioStatusView.setText("Audio vacío: cuelga llamadas antes de grabar");
+                }
+                return;
+            }
+            if (activeAudioStatusView != null) {
+                activeAudioStatusView.setText("Audio listo (" + (recFile.length() / 1024) + " KB)");
+            }
         }
     }
 
@@ -236,12 +294,35 @@ public class PackDetailActivity extends AppCompatActivity {
             Toast.makeText(this, "Agrega al menos 3 stickers para exportar a WhatsApp", Toast.LENGTH_LONG).show();
             return;
         }
+
+        File packDir = MediaProcessor.getPackDir(this, currentPack.id);
+        File tray = new File(packDir, currentPack.trayImageFile);
+        if (!tray.exists() || tray.length() == 0 || tray.length() > 50 * 1024) {
+            Toast.makeText(this, "Error en el ícono tray.png del paquete", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        for (StickerItem item : currentPack.stickers) {
+            File img = new File(packDir, item.imageFileName);
+            if (!img.exists() || img.length() == 0 || img.length() > 100 * 1024) {
+                Toast.makeText(this, "Sticker inválido o mayor a 100 KB: " + item.imageFileName, Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (item.hasSound()) {
+                File snd = new File(packDir, item.soundFileName);
+                if (!snd.exists() || snd.length() == 0 || snd.length() > 1024 * 1024) {
+                    Toast.makeText(this, "Audio vacío o dañado en un sticker; bórralo y agrégalo de nuevo", Toast.LENGTH_LONG).show();
+                    return;
+                }
+            }
+        }
+
         Intent intent = new Intent("com.whatsapp.intent.action.ENABLE_STICKER_PACK");
         intent.putExtra("sticker_pack_id", currentPack.id);
         intent.putExtra("sticker_pack_authority", getPackageName() + ".stickercontentprovider");
         intent.putExtra("sticker_pack_name", currentPack.name);
         try {
-            startActivityForResult(intent, 200);
+            whatsappExportLauncher.launch(intent);
         } catch (ActivityNotFoundException e) {
             Toast.makeText(this, "WhatsApp no está instalado", Toast.LENGTH_SHORT).show();
         }

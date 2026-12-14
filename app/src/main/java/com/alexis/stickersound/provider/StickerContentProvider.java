@@ -4,6 +4,7 @@ import android.content.ContentProvider;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.UriMatcher;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
@@ -18,6 +19,7 @@ import com.alexis.stickersound.model.StickerPack;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.util.Collections;
 import java.util.List;
 
 public class StickerContentProvider extends ContentProvider {
@@ -74,7 +76,7 @@ public class StickerContentProvider extends ContentProvider {
         } else if (code == METADATA_SINGLE_CODE) {
             String packId = uri.getLastPathSegment();
             StickerPack pack = dbHelper.getPackById(packId);
-            return buildPacksCursor(pack != null ? java.util.Collections.singletonList(pack) : java.util.Collections.emptyList());
+            return buildPacksCursor(pack != null ? Collections.singletonList(pack) : Collections.emptyList());
         } else if (code == STICKERS_CODE) {
             String packId = uri.getLastPathSegment();
             return buildStickersCursor(dbHelper.getStickersForPack(packId));
@@ -112,8 +114,8 @@ public class StickerContentProvider extends ContentProvider {
                     "",
                     "",
                     String.valueOf(p.imageDataVersion),
-                    1, // evita caché desactualizada
-                    0  // paquete estático (permite stickers con sonido y mudos)
+                    1,
+                    0
             });
         }
         return cursor;
@@ -140,25 +142,25 @@ public class StickerContentProvider extends ContentProvider {
 
     @Nullable
     @Override
-    public ParcelFileDescriptor openFile(@NonNull Uri uri, @NonNull String mode) throws FileNotFoundException {
+    public AssetFileDescriptor openAssetFile(@NonNull Uri uri, @NonNull String mode) throws FileNotFoundException {
         if (uriMatcher.match(uri) != STICKERS_ASSET_CODE || getContext() == null) {
             throw new FileNotFoundException("URI inválida: " + uri);
         }
         List<String> segments = uri.getPathSegments();
-        // segments: ["stickers_asset", "<pack_id>", "<file_name>"]
         String packId = segments.get(segments.size() - 2);
         String fileName = segments.get(segments.size() - 1);
 
-        // Seguridad contra path traversal
         if (packId.contains("..") || fileName.contains("..")) {
             throw new FileNotFoundException("Ruta no permitida");
         }
 
         File file = new File(getContext().getFilesDir(), "packs/" + packId + "/" + fileName);
-        if (!file.exists()) {
-            throw new FileNotFoundException("Archivo no encontrado: " + file.getAbsolutePath());
+        if (!file.exists() || file.length() == 0) {
+            throw new FileNotFoundException("Archivo inválido o vacío: " + file.getAbsolutePath());
         }
-        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
+
+        ParcelFileDescriptor pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
+        return new AssetFileDescriptor(pfd, 0, file.length());
     }
 
     @Nullable
